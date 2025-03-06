@@ -18,6 +18,7 @@ from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 
 import ray
 import hydra
+import nvtx
 
 
 @hydra.main(config_path='config', config_name='ppo_trainer', version_base=None)
@@ -33,8 +34,23 @@ def run_ppo(config, compute_score=None):
     ray.get(main_task.remote(config, compute_score))
 
 
-@ray.remote(num_cpus=1)  # please make sure main_task is not scheduled on head
+@ray.remote(
+    num_cpus=1,
+    runtime_env={
+        "nsight": {
+            "t": "cuda,nvtx,cublas,cublas-verbose,cusparse,cusparse-verbose,cudnn,opengl,opengl-annotations,openacc,openmp,osrt,mpi,nvvideo,vulkan,vulkan-annotations,oshmem,ucx",
+            "cuda-memory-usage": "true",
+            "cuda-graph-trace": "graph",
+            #"capture-range": "nvtx",
+            #"capture-range-end": "stop",
+            #"nvtx-capture": "main_task",
+            "kill": "none"}})
+# please make sure main_task is not scheduled on head
 def main_task(config, compute_score=None):
+
+    #registration = nvtx.register_string("main_task", domain="my_domain")
+    nvtx_main_task = nvtx.start_range(message="main_task", color="blue")
+
     from verl.utils.fs import copy_local_path_from_hdfs
     # print initial config
     from pprint import pprint
@@ -124,6 +140,8 @@ def main_task(config, compute_score=None):
                             val_reward_fn=val_reward_fn)
     trainer.init_workers()
     trainer.fit()
+
+    nvtx.end_range(nvtx_main_task)
 
 
 if __name__ == '__main__':
