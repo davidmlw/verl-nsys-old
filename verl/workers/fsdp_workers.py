@@ -41,6 +41,8 @@ from verl.workers.sharding_manager.fsdp_ulysses import FSDPUlyssesShardingManage
 
 from codetiming import Timer
 
+import nvtx
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv('VERL_PPO_LOGGING_LEVEL', 'WARN'))
 
@@ -407,6 +409,8 @@ class ActorRolloutRefWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def update_actor(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_update_actor = nvtx.start_range(message="update_actor", color="red")
         data = data.to('cuda')
 
         assert self._is_actor
@@ -448,10 +452,14 @@ class ActorRolloutRefWorker(Worker):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(optimizer=self.actor_optimizer)
         torch.cuda.empty_cache()
+        nvtx.end_range(nvtx_update_actor)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def generate_sequences(self, prompts: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_generate_sequences = nvtx.start_range(message="generate_sequences", color="red")
         prompts = prompts.to('cuda')
 
         assert self._is_rollout
@@ -488,10 +496,14 @@ class ActorRolloutRefWorker(Worker):
         # clear kv cache
         torch.cuda.empty_cache()
         log_gpu_memory_usage('After recompute log prob', logger=logger)
+        nvtx.end_range(nvtx_generate_sequences)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_log_prob(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_compute_log_prob = nvtx.start_range(message="compute_log_prob", color="red")
         assert self._is_actor
         if self._is_offload_param:
             load_fsdp_param_and_grad(module=self.actor_module_fsdp,
@@ -525,10 +537,14 @@ class ActorRolloutRefWorker(Worker):
         # clear kv cache
         torch.cuda.empty_cache()
         log_gpu_memory_usage('After compute_log_prob', logger=logger)
+        nvtx.end_range(nvtx_compute_log_prob)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_ref_log_prob(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_compute_ref_log_prob = nvtx.start_range(message="compute_ref_log_prob", color="red")
         assert self._is_ref
 
         data = data.to('cuda')
@@ -552,6 +568,8 @@ class ActorRolloutRefWorker(Worker):
             self.ref_policy.actor_module._handle.reshard(True)
 
         torch.cuda.empty_cache()
+        nvtx.end_range(nvtx_compute_ref_log_prob)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -773,6 +791,8 @@ class CriticWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_values(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_compute_values = nvtx.start_range(message="compute_values", color="red")
         data = data.to('cuda')
 
         if self._is_offload_param:
@@ -794,10 +814,14 @@ class CriticWorker(Worker):
         if self._is_offload_param:
             offload_fsdp_param_and_grad(module=self.critic_module, offload_grad=self._is_offload_grad)
         torch.cuda.empty_cache()
+        nvtx.end_range(nvtx_compute_values)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def update_critic(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_update_critic = nvtx.start_range(message="update_critic", color="red")
         data = data.to('cuda')
         if self._is_offload_param:
             load_fsdp_param_and_grad(module=self.critic_module,
@@ -831,6 +855,8 @@ class CriticWorker(Worker):
             offload_fsdp_optimizer(optimizer=self.critic_optimizer)
         torch.cuda.empty_cache()
         output = output.to('cpu')
+        nvtx.end_range(nvtx_update_critic)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)

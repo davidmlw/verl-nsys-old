@@ -252,15 +252,15 @@ class RayWorkerGroup(WorkerGroup):
 
                 ray_cls_with_init.update_options({
                     'runtime_env': {'env_vars': env_vars,
-                                    "nsight":
-                                    {
+                                    #"nsight":
+                                    #   {
                                         #"t": "cuda,nvtx,cublas,cublas-verbose,cusparse,cusparse-verbose,cudnn,opengl,pengl-annotations,openacc,openmp,osrt,mpi,nvvideo,vulkan,vulkan-annotations,oshmem,ucx",
-                                        "t": "cuda,nvtx,cublas",
-                                        "cuda-memory-usage": "true",
-                                        "cuda-graph-trace": "graph",
+                                        #"t": "cuda,nvtx,cublas",
+                                        #"cuda-memory-usage": "true",
+                                        #"cuda-graph-trace": "graph",
                                         #"capture-range": "cudaProfilerApi",
-                                        #"capture-range-end": "stop",
-                                        "kill": "none"}
+                                        #"capture-range-end": "repeat-shutdown:6",
+                                        #"kill": "none"}
                                     },
                     'name': name})
 
