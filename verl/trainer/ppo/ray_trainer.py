@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pprint import pprint
 from typing import Dict, Optional, Type
+import nvtx
 
 import numpy as np
 import ray
@@ -667,6 +668,7 @@ class RayPPOTrainer:
 
         return metric_dict
 
+    @nvtx.annotate()
     def init_workers(self):
         """Init resource pool and worker group"""
         self.resource_pool_manager.create_resource_pool()
@@ -841,6 +843,7 @@ class RayPPOTrainer:
         global_balance_stats = log_seqlen_unbalance(seqlen_list=global_seqlen_lst, partitions=global_partition_lst, prefix=logging_prefix)
         metrics.update(global_balance_stats)
 
+    @nvtx.annotate()
     def fit(self):
         """
         The training loop of PPO.
@@ -850,6 +853,7 @@ class RayPPOTrainer:
         """
         from omegaconf import OmegaConf
 
+        nvtx_start_fit = nvtx.start_range(message="start_fit", color="blue")
         from verl.utils.tracking import Tracking
 
         logger = Tracking(
@@ -880,11 +884,13 @@ class RayPPOTrainer:
         # we start from step 1
         self.global_steps += 1
         last_val_metrics = None
+        nvtx.end_range(nvtx_start_fit)
 
         for epoch in range(self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
                 metrics = {}
                 timing_raw = {}
+                nvtx_batch = nvtx.start_range(message="batch", color="red")
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
 
                 # pop those keys for generation
@@ -900,18 +906,21 @@ class RayPPOTrainer:
                     batch_keys=batch_keys_to_pop,
                     non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
                 )
+                nvtx.end_range(nvtx_batch)
 
                 is_last_step = self.global_steps >= self.total_training_steps
 
                 with _timer("step", timing_raw):
                     # generate a batch
                     with _timer("gen", timing_raw):
+                        nvtx_gen = nvtx.start_range(message="gen", color="green")
                         if not self.async_rollout_mode:
                             gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch)
                         else:
                             self.async_rollout_manager.wake_up()
                             gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch)
                             self.async_rollout_manager.sleep()
+                        nvtx.end_range(nvtx_gen)
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         with _timer("gen_max", timing_raw):
@@ -956,6 +965,7 @@ class RayPPOTrainer:
                             reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
 
                     # recompute old_log_probs
+                    nvtx_old_log_prob = nvtx.start_range(message="old_log_prob", color="yellow")
                     with _timer("old_log_prob", timing_raw):
                         old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
                         entropys = old_log_prob.batch["entropys"]
@@ -966,19 +976,25 @@ class RayPPOTrainer:
                         metrics.update(old_log_prob_metrics)
                         old_log_prob.batch.pop("entropys")
                         batch = batch.union(old_log_prob)
+                    nvtx.end_range(nvtx_old_log_prob)
 
+                    nvtx_ref = nvtx.start_range(message="ref", color="purple")
                     if self.use_reference_policy:
                         # compute reference log_prob
                         with _timer("ref", timing_raw):
                             ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
                             batch = batch.union(ref_log_prob)
+                    nvtx.end_range(nvtx_ref)
 
                     # compute values
+                    nvtx_values = nvtx.start_range(message="values", color="orange")
                     if self.use_critic:
                         with _timer("values", timing_raw):
                             values = self.critic_wg.compute_values(batch)
                             batch = batch.union(values)
+                    nvtx.end_range(nvtx_values)
 
+                    nvtx_compute_advantage = nvtx.start_range(message="compute_advantage", color="red")
                     with _timer("adv", timing_raw):
                         # we combine with rule-based rm
                         reward_extra_infos_dict: dict[str, list]
@@ -1010,21 +1026,26 @@ class RayPPOTrainer:
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                             multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                         )
+                    nvtx.end_range(nvtx_compute_advantage)
 
                     # update critic
+                    nvtx_update_critic = nvtx.start_range(message="update_critic", color="red")
                     if self.use_critic:
                         with _timer("update_critic", timing_raw):
                             critic_output = self.critic_wg.update_critic(batch)
                         critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
                         metrics.update(critic_output_metrics)
+                    nvtx.end_range(nvtx_update_critic)
 
                     # implement critic warmup
                     if self.config.trainer.critic_warmup <= self.global_steps:
                         # update actor
+                        nvtx_update_actor = nvtx.start_range(message="update_actor", color="red")
                         with _timer("update_actor", timing_raw):
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                        nvtx.end_range(nvtx_update_actor)
                         metrics.update(actor_output_metrics)
 
                     # Log rollout generations if enabled

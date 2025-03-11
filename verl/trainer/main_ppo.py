@@ -19,6 +19,7 @@ import os
 
 import hydra
 import ray
+import nvtx
 
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 from verl.trainer.ppo.reward import load_reward_manager
@@ -76,7 +77,16 @@ def run_ppo(config) -> None:
     ray.get(runner.run.remote(config))
 
 
-@ray.remote(num_cpus=1)  # please make sure main_task is not scheduled on head
+@ray.remote(num_cpus=1,
+    runtime_env={
+        "nsight": {
+            "t": "cuda,nvtx,cublas,cublas-verbose,cusparse,cusparse-verbose,cudnn,opengl,opengl-annotations,openacc,openmp,osrt,mpi,nvvideo,vulkan,vulkan-annotations,oshmem,ucx",
+            "cuda-memory-usage": "true",
+            "cuda-graph-trace": "graph",
+            #"capture-range": "nvtx",
+            #"capture-range-end": "stop",
+            #"nvtx-capture": "main_task",
+            "kill": "none"}})  # please make sure main_task is not scheduled on head
 class TaskRunner:
     def run(self, config):
         # print initial config
@@ -240,6 +250,8 @@ def create_rl_sampler(data_config, dataset):
         sampler = SequentialSampler(data_source=dataset)
 
     return sampler
+
+    nvtx.end_range(nvtx_main_task)
 
 
 if __name__ == "__main__":
