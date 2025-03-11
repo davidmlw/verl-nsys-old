@@ -39,7 +39,17 @@ def run_ppo(config) -> None:
             num_cpus=config.ray_init.num_cpus,
         )
 
-    runner = TaskRunner.remote()
+    if config.trainer.profile_steps:
+        runner = TaskRunner.options(runtime_env={"nsight": {
+            "t": "cuda,nvtx,cublas,cublas-verbose,cusparse,cusparse-verbose,cudnn,opengl,opengl-annotations,openacc,openmp,osrt,mpi,nvvideo,vulkan,vulkan-annotations,oshmem,ucx",
+            "cuda-memory-usage": "true",
+            "cuda-graph-trace": "graph",
+            #"capture-range": "nvtx",
+            #"capture-range-end": "stop",
+            #"nvtx-capture": "main_task",
+            "kill": "none"}}).remote()
+    else:
+        runner = TaskRunner.remote()
     ray.get(runner.run.remote(config))
 
 

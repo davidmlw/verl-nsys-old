@@ -20,6 +20,7 @@ import os
 import warnings
 from typing import Union
 
+from pprint import pprint
 import psutil
 import torch
 import torch.distributed
@@ -71,6 +72,8 @@ from dataclasses import asdict
 import json
 
 
+import nvtx
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -104,7 +107,17 @@ class ActorRolloutRefWorker(Worker):
     """
 
     def __init__(self, config: DictConfig, role: str):
-        super().__init__()
+        self.profile_discrete = (config.actor.get("profile_discrete", False)
+                            or config.rollout.get("profile_discrete", False)
+                            or config.ref.get("profile_discrete", False))
+        profile_ranks_all = (config.actor.get("profile_ranks_all", False)
+                            or config.rollout.get("profile_ranks_all", False)
+                            or config.ref.get("profile_ranks_all", False))
+        profile_ranks = ([] if config.actor.profile_ranks is None else config.actor.profile_ranks
+                        ) + ([] if config.rollout.profile_ranks is None else config.rollout.profile_ranks
+                        ) + ([] if config.ref.profile_ranks is None else config.ref.profile_ranks)
+
+        super().__init__(profile_discrete=self.profile_discrete, profile_ranks=profile_ranks, profile_ranks_all=profile_ranks_all)
         self.config = config
         import torch.distributed
 
@@ -135,6 +148,10 @@ class ActorRolloutRefWorker(Worker):
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
         self._is_ref = self.role in ["ref", "actor_rollout_ref"]
+
+        self.profile_actor = self._is_actor and (self.config.actor.profile_ranks is not None)
+        self.profile_rollout = self._is_rollout and (self.config.rollout.profile_ranks is not None)
+        self.profile_ref = self._is_ref and (self.config.ref.profile_ranks is not None)
 
         self._is_offload_param = False
         self._is_offload_optimizer = False
@@ -208,7 +225,7 @@ class ActorRolloutRefWorker(Worker):
 
         # override model kwargs
         actor_model_config = AutoConfig.from_pretrained(local_path, trust_remote_code=trust_remote_code, attn_implementation="flash_attention_2")
-                
+
         # patch for kimi-vl
         if getattr(actor_model_config, "model_type", None) == "kimi_vl":
             actor_model_config.text_config.topk_method = "greedy"
@@ -592,6 +609,10 @@ class ActorRolloutRefWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def update_actor(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete:
+                torch.cuda.profiler.start()
+            nvtx_update_actor = nvtx.start_range(message="update_actor", color="red")
         # Support all hardwares
         data = data.to(get_torch_device().current_device())
 
@@ -631,10 +652,18 @@ class ActorRolloutRefWorker(Worker):
             offload_fsdp_optimizer(optimizer=self.actor_optimizer)
             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
 
+        if self.profile:
+            nvtx.end_range(nvtx_update_actor)
+            if self.profile_discrete and self.profile_actor:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def generate_sequences(self, prompts: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_rollout:
+                torch.cuda.profiler.start()
+            nvtx_generate_sequences = nvtx.start_range(message="generate_sequences", color="red")
         # Support all hardwares
         prompts = prompts.to(get_torch_device().current_device())
 
@@ -650,7 +679,7 @@ class ActorRolloutRefWorker(Worker):
 
             prompts = self.rollout_sharding_manager.preprocess_data(prompts)
             output = self.rollout.generate_sequences(prompts=prompts)
-            
+
             log_gpu_memory_usage("After rollout generation", logger=logger)
 
             output = self.rollout_sharding_manager.postprocess_data(output)
@@ -659,6 +688,10 @@ class ActorRolloutRefWorker(Worker):
 
         # clear kv cache
         get_torch_device().empty_cache()
+        if self.profile:
+            nvtx.end_range(nvtx_generate_sequences)
+            if self.profile_discrete and self.profile_rollout:
+                torch.cuda.profiler.stop()
         return output
 
 
@@ -666,6 +699,10 @@ class ActorRolloutRefWorker(Worker):
     def compute_log_prob(self, data: DataProto):
         # when is_lora is True, we use the actor without lora applied to calculate the log_prob
         # which is mostly used for ref log_prob calculation
+        if self.profile:
+            if self.profile_discrete and self.profile_actor:
+                torch.cuda.profiler.start()
+            nvtx_compute_log_prob = nvtx.start_range(message="compute_log_prob", color="red")
         assert self._is_actor
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.actor_module_fsdp)
@@ -702,16 +739,28 @@ class ActorRolloutRefWorker(Worker):
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)
             log_gpu_memory_usage("After offload actor model during compute_log_prob", logger=logger)
 
+        if self.profile:
+            nvtx.end_range(nvtx_compute_log_prob)
+            if self.profile_discrete and self.profile_actor:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_ref_log_prob(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_ref:
+                torch.cuda.profiler.start()
+            nvtx_compute_ref_log_prob = nvtx.start_range(message="compute_ref_log_prob", color="red")
         if self._is_lora:
             # if _is_lora, actor without lora applied is the ref
             data.meta_info['is_lora'] = True
             data = self.compute_log_prob(data)
             # this old_log_probs is in fact ref_log_prob
             data = DataProto.from_dict(tensors={'ref_log_prob': data.batch['old_log_probs']})
+            if self.profile:
+                nvtx.end_range(nvtx_compute_ref_log_prob)
+                if self.profile_discrete and self.profile_ref:
+                    torch.cuda.profiler.stop()
             return data
         assert self._is_ref
         # else:
@@ -737,6 +786,10 @@ class ActorRolloutRefWorker(Worker):
         if self.world_size > 1 and fsdp_version(self.ref_policy.actor_module) == 1:
             self.ref_policy.actor_module._handle.reshard(True)
 
+        if self.profile:
+            nvtx.end_range(nvtx_compute_ref_log_prob)
+            if self.profile_discrete and self.profile_ref:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -794,7 +847,9 @@ class ActorRolloutRefWorker(Worker):
 
 class CriticWorker(Worker):
     def __init__(self, config):
-        super().__init__()
+        profile_discrete = config.get("profile_discrete", False)
+        profile_ranks = config.profile_ranks
+        super().__init__(profile_discrete=profile_discrete, profile_ranks=profile_ranks)
         import torch.distributed
 
         if not torch.distributed.is_initialized():
@@ -819,6 +874,8 @@ class CriticWorker(Worker):
         # set FSDP offload params
         self._is_offload_param = self.config.model.fsdp_config.param_offload
         self._is_offload_optimizer = self.config.model.fsdp_config.optimizer_offload
+
+        self.profile_critic = self.config.profile_ranks is not None
 
         # normalize config
         self.config.ppo_mini_batch_size *= self.config.rollout_n
@@ -901,7 +958,7 @@ class CriticWorker(Worker):
 
             if config.model.get("enable_gradient_checkpointing", False):
                 critic_module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        
+
         if self._is_lora:
             print("Applying LoRA to critic module")
             critic_module.enable_input_require_grads()
@@ -1038,6 +1095,10 @@ class CriticWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_values(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_critic:
+                torch.cuda.profiler.start()
+            nvtx_compute_values = nvtx.start_range(message="compute_values", color="red")
         # Support all hardwares
         data = data.to(get_torch_device().current_device())
 
@@ -1057,10 +1118,18 @@ class CriticWorker(Worker):
         output = output.to("cpu")
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.critic_module)
+        if self.profile:
+            nvtx.end_range(nvtx_compute_values)
+            if self.profile_discrete and self.profile_critic:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def update_critic(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_critic:
+                torch.cuda.profiler.start()
+            nvtx_update_critic = nvtx.start_range(message="update_critic", color="red")
         # Support all hardwares
         data = data.to(get_torch_device().current_device())
         if self._is_offload_param:
@@ -1092,6 +1161,10 @@ class CriticWorker(Worker):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(optimizer=self.critic_optimizer)
 
+        if self.profile:
+            nvtx.end_range(nvtx_update_critic)
+            if self.profile_discrete and self.profile_critic:
+                torch.cuda.profiler.stop()
         output = output.to("cpu")
         return output
 
@@ -1132,7 +1205,9 @@ class RewardModelWorker(Worker):
     """
 
     def __init__(self, config):
-        super().__init__()
+        profile_discrete = config.get("profile_discrete", False)
+        profile_ranks = config.profile_ranks
+        super().__init__(profile_discrete=profile_discrete, profile_ranks=profile_ranks)
         import torch.distributed
 
         if not torch.distributed.is_initialized():
@@ -1155,6 +1230,8 @@ class RewardModelWorker(Worker):
         self.ulysses_sharding_manager = FSDPUlyssesShardingManager(self.ulysses_device_mesh)
 
         self.use_remove_padding = self.config.model.get("use_remove_padding", False)
+
+        self.profile_reward = self.config.profile_ranks is not None
 
         # normalize config
         if self.config.micro_batch_size is not None:
@@ -1368,6 +1445,10 @@ class RewardModelWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_rm_score(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_reward:
+                torch.cuda.profiler.start()
+            nvtx_compute_rm_score = nvtx.start_range(message="compute_rm_score", color="red")
         import itertools
 
         from verl.utils.seqlen_balancing import get_reverse_idx, rearrange_micro_batches
@@ -1424,6 +1505,10 @@ class RewardModelWorker(Worker):
             self.reward_module._handle.reshard(True)
 
         output = output.to("cpu")
+        if self.profile:
+            nvtx.end_range(nvtx_compute_rm_score)
+            if self.profile_discrete and self.profile_reward:
+                torch.cuda.profiler.stop()
         return output
 
 

@@ -25,6 +25,7 @@ import torch.distributed
 from codetiming import Timer
 from megatron.core import parallel_state as mpu
 from omegaconf import DictConfig
+import nvtx
 
 from verl import DataProto
 from verl.single_controller.base.decorator import Dispatch, register
@@ -75,7 +76,17 @@ class ActorRolloutRefWorker(MegatronWorker):
     """
 
     def __init__(self, config: DictConfig, role: str):
-        super().__init__()
+        self.profile_discrete = (config.actor.get("profile_discrete", False)
+                            or config.rollout.get("profile_discrete", False)
+                            or config.ref.get("profile_discrete", False))
+        profile_ranks_all = (config.actor.get("profile_ranks_all", False)
+                            or config.rollout.get("profile_ranks_all", False)
+                            or config.ref.get("profile_ranks_all", False))
+        profile_ranks = ([] if config.actor.profile_ranks is None else config.actor.profile_ranks
+                        ) + ([] if config.rollout.profile_ranks is None else config.rollout.profile_ranks
+                        ) + ([] if config.ref.profile_ranks is None else config.ref.profile_ranks)
+
+        super().__init__(profile_discrete=self.profile_discrete, profile_ranks=profile_ranks, profile_ranks_all=profile_ranks_all)
         self.config = config
 
         # NOTE(sgm): We utilize colocate WorkerGroup by default.
@@ -138,6 +149,10 @@ class ActorRolloutRefWorker(MegatronWorker):
             else:
                 assert self.config.ref.get("log_prob_micro_batch_size_per_gpu", None) is not None, "Please note that in the ref policy configuration, `log_prob_micro_batch_size_per_gpu` and `log_prob_micro_batch_size` should not be None at the same time."
             self._ref_is_offload_param = self.config.ref.megatron.get("param_offload", False)
+
+        self.profile_actor = self._is_actor and (self.config.actor.profile_ranks is not None)
+        self.profile_rollout = self._is_rollout and (self.config.rollout.profile_ranks is not None)
+        self.profile_ref = self._is_ref and (self.config.ref.profile_ranks is not None)
 
     def _build_model_optimizer(self, model_path, optim_config, override_model_config, override_transformer_config):
         from megatron.core.models.gpt.gpt_model import ModelType
@@ -406,6 +421,10 @@ class ActorRolloutRefWorker(MegatronWorker):
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     @GPUMemoryLogger(role="update_actor", logger=logger)
     def update_actor(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_actor:
+                torch.cuda.profiler.start()
+            nvtx_update_actor = nvtx.start_range(message="update_actor", color="red")
         assert self._is_actor
         if self._is_offload_param:
             load_megatron_model_to_gpu(self.actor_module)
@@ -437,11 +456,19 @@ class ActorRolloutRefWorker(MegatronWorker):
             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
 
         torch.cuda.empty_cache()
+        if self.profile:
+            nvtx.end_range(nvtx_update_actor)
+            if self.profile_discrete and self.profile_actor:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     @GPUMemoryLogger(role="generate_sequences", logger=logger)
     def generate_sequences(self, prompts: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_rollout:
+                torch.cuda.profiler.start()
+            nvtx_generate_sequences = nvtx.start_range(message="generate_sequences", color="red")
         assert self._is_rollout
         if self._is_offload_param:
             load_megatron_model_to_gpu(self.actor_module)
@@ -476,11 +503,19 @@ class ActorRolloutRefWorker(MegatronWorker):
         output = output.to("cpu")
         # clear kv cache
         torch.cuda.empty_cache()
+        if self.profile:
+            nvtx.end_range(nvtx_generate_sequences)
+            if self.profile_discrete and self.profile_rollout:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     @GPUMemoryLogger(role="compute_ref_log_prob", logger=logger)
     def compute_ref_log_prob(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_ref:
+                torch.cuda.profiler.start()
+            nvtx_compute_ref_log_prob = nvtx.start_range(message="compute_ref_log_prob", color="red")
         assert self._is_ref
         if self._ref_is_offload_param:
             load_megatron_model_to_gpu(self.ref_module, load_grad=False)
@@ -498,11 +533,19 @@ class ActorRolloutRefWorker(MegatronWorker):
             offload_megatron_model_to_cpu(self.ref_module)
             log_gpu_memory_usage("After offload ref params and grad during compute_ref_log_prob", logger=logger)
         torch.cuda.empty_cache()
+        if self.profile:
+            nvtx.end_range(nvtx_compute_ref_log_prob)
+            if self.profile_discrete and self.profile_ref:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     @GPUMemoryLogger(role="compute_log_prob", logger=logger)
     def compute_log_prob(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_actor:
+                torch.cuda.profiler.start()
+            nvtx_compute_log_prob = nvtx.start_range(message="compute_log_prob", color="red")
         assert self._is_actor
         if self._is_offload_param:
             load_megatron_model_to_gpu(self.actor_module, load_grad=False)
@@ -521,6 +564,10 @@ class ActorRolloutRefWorker(MegatronWorker):
             offload_megatron_model_to_cpu(self.actor_module)
             log_gpu_memory_usage("After offload actor params and grad during compute_log_prob", logger=logger)
         torch.cuda.empty_cache()
+        if self.profile:
+            nvtx.end_range(nvtx_compute_log_prob)
+            if self.profile_discrete and self.profile_actor:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -549,8 +596,12 @@ class ActorRolloutRefWorker(MegatronWorker):
 
 class CriticWorker(MegatronWorker):
     def __init__(self, config):
-        super().__init__()
+        profile_discrete = config.get("profile_discrete", False)
+        profile_ranks = config.profile_ranks
+        profile_ranks_all = config.get("profile_ranks_all", False)
+        super().__init__(profile_discrete=profile_discrete, profile_ranks=profile_ranks, profile_ranks_all=profile_ranks_all)
         self.config = config
+        self.profile_critic = self.config.profile_ranks is not None
 
         # NOTE(sgm): We utilize colocate WorkerGroup by default.
         # As a result, Workers for different model share the same process.
@@ -691,6 +742,10 @@ class CriticWorker(MegatronWorker):
 
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     def compute_values(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_critic:
+                torch.cuda.profiler.start()
+            nvtx_compute_values = nvtx.start_range(message="compute_values", color="red")
         micro_batch_size = self.config.ppo_micro_batch_size_per_gpu
         data.meta_info["micro_batch_size"] = micro_batch_size
         data.meta_info["max_token_len"] = self.config.forward_max_token_len_per_gpu
@@ -703,10 +758,18 @@ class CriticWorker(MegatronWorker):
         output = output.to("cpu")
         if self._is_offload_param:
             offload_megatron_model_to_cpu(self.critic_module)
+        if self.profile:
+            nvtx.end_range(nvtx_compute_values)
+            if self.profile_discrete and self.profile_critic:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     def update_critic(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_critic:
+                torch.cuda.profiler.start()
+            nvtx_update_critic = nvtx.start_range(message="update_critic", color="red")
         data = data.to(torch.cuda.current_device())
 
         if self._is_offload_param:
@@ -728,6 +791,10 @@ class CriticWorker(MegatronWorker):
         if self._is_offload_optimizer:
             offload_megatron_optimizer(self.critic_optimizer)
         output = output.to("cpu")
+        if self.profile:
+            nvtx.end_range(nvtx_update_critic)
+            if self.profile_discrete and self.profile_critic:
+                torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -755,8 +822,12 @@ class RewardModelWorker(MegatronWorker):
     """
 
     def __init__(self, config):
-        super().__init__()
+        profile_discrete = config.get("profile_discrete", False)
+        profile_ranks = config.profile_ranks
+        profile_ranks_all = config.get("profile_ranks_all", False)
+        super().__init__(profile_discrete=profile_discrete, profile_ranks=profile_ranks, profile_ranks_all=profile_ranks_all)
         self.config = config
+        self.profile_reward = self.config.profile_ranks is not None
 
         # NOTE(sgm): We utilize colocate WorkerGroup by default.
         # As a result, Workers for different model share the same process.
@@ -881,10 +952,18 @@ class RewardModelWorker(MegatronWorker):
     # the input_ids, responses, attention_mask and position_ids may be different!
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     def compute_rm_score(self, data: DataProto):
+        if self.profile:
+            if self.profile_discrete and self.profile_reward:
+                torch.cuda.profiler.start()
+            nvtx_compute_rm_score = nvtx.start_range(message="compute_rm_score", color="red")
         data.meta_info["micro_batch_size"] = self.config.micro_batch_size_per_gpu
         data.meta_info["max_token_len"] = self.config.forward_max_token_len_per_gpu
         data.meta_info["use_dynamic_bsz"] = self.config.use_dynamic_bsz
         data = data.to(torch.cuda.current_device())
         output = self.rm.compute_reward(data)
         output = output.to("cpu")
+        if self.profile:
+            nvtx.end_range(nvtx_compute_rm_score)
+            if self.profile_discrete and self.profile_reward:
+                torch.cuda.profiler.stop()
         return output
