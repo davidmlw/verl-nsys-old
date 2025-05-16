@@ -584,11 +584,9 @@ class ActorRolloutRefWorker(Worker):
             output = output.to("cpu")
 
         if self._is_offload_param:
-            print("Actor offload param")
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)
             log_gpu_memory_usage("After offload actor model during update_actor", logger=logger)
         if self._is_offload_optimizer:
-            print("Actor offload optimizer")
             offload_fsdp_optimizer(optimizer=self.actor_optimizer)
             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
             nvtx.end_range(nvtx_update_actor)
@@ -637,7 +635,6 @@ class ActorRolloutRefWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_log_prob(self, data: DataProto):
-        log_gpu_memory_usage('Before compute log prob', logger=None)
         torch.cuda.profiler.start()
         nvtx_compute_log_prob = nvtx.start_range(message="compute_log_prob", color="red")
         assert self._is_actor
@@ -678,7 +675,6 @@ class ActorRolloutRefWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_ref_log_prob(self, data: DataProto):
-        log_gpu_memory_usage('Before compute ref log prob', logger=None)
         torch.cuda.profiler.start()
         nvtx_compute_ref_log_prob = nvtx.start_range(message="compute_ref_log_prob", color="red")
         assert self._is_ref
@@ -982,7 +978,6 @@ class CriticWorker(Worker):
             offload_fsdp_model_to_cpu(self.critic_module)
         nvtx.end_range(nvtx_compute_values)
         torch.cuda.profiler.stop()
-        log_gpu_memory_usage('After compute values', logger=None)
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
@@ -1016,11 +1011,10 @@ class CriticWorker(Worker):
             output = self.ulysses_sharding_manager.postprocess_data(data=output)
 
         if self._is_offload_param:
-            print("Critic offload param")
             offload_fsdp_model_to_cpu(self.critic_module)
         if self._is_offload_optimizer:
-            print("Critic offload optimizer")
             offload_fsdp_optimizer(optimizer=self.critic_optimizer)
+
         nvtx.end_range(nvtx_update_critic)
         torch.cuda.profiler.stop()
         output = output.to("cpu")
@@ -1294,6 +1288,8 @@ class RewardModelWorker(Worker):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_rm_score(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_compute_rm_score = nvtx.start_range(message="compute_rm_score", color="red")
         import itertools
 
         from verl.utils.seqlen_balancing import get_reverse_idx, rearrange_micro_batches
@@ -1349,6 +1345,8 @@ class RewardModelWorker(Worker):
         self.reward_module._handle.reshard(True)
 
         output = output.to("cpu")
+        nvtx.end_range(nvtx_compute_rm_score)
+        torch.cuda.profiler.stop()
         return output
 
 

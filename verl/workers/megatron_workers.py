@@ -24,6 +24,7 @@ import torch.distributed
 from codetiming import Timer
 from megatron.core import parallel_state as mpu
 from omegaconf import DictConfig
+import nvtx
 
 from verl import DataProto
 from verl.single_controller.base.decorator import Dispatch, register
@@ -221,7 +222,7 @@ class ActorRolloutRefWorker(MegatronWorker):
 
             # NOTE(sgm): If the QKV and gate_up projection layer are concate together in actor,
             # we will reorganize their weight format when resharding from actor to rollout.
-            
+
 
             infer_tp = self.config.rollout.tensor_model_parallel_size
             dp = self.world_size // infer_tp
@@ -377,6 +378,8 @@ class ActorRolloutRefWorker(MegatronWorker):
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     @GPUMemoryLogger(role="update_actor", logger=logger)
     def update_actor(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_update_actor = nvtx.start_range(message="update_actor", color="red")
         assert self._is_actor
         if self._is_offload_param:
             load_megatron_model_to_gpu(self.actor_module)
@@ -408,11 +411,15 @@ class ActorRolloutRefWorker(MegatronWorker):
             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
 
         torch.cuda.empty_cache()
+        nvtx.end_range(nvtx_update_actor)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.MEGATRON_PP_AS_DP_PROTO)
     @GPUMemoryLogger(role="generate_sequences", logger=logger)
     def generate_sequences(self, prompts: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_generate_sequences = nvtx.start_range(message="generate_sequences", color="red")
         assert self._is_rollout
         if self._is_offload_param:
             load_megatron_model_to_gpu(self.actor_module)
@@ -437,11 +444,15 @@ class ActorRolloutRefWorker(MegatronWorker):
         output = output.to("cpu")
         # clear kv cache
         torch.cuda.empty_cache()
+        nvtx.end_range(nvtx_generate_sequences)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     @GPUMemoryLogger(role="compute_ref_log_prob", logger=logger)
     def compute_ref_log_prob(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_compute_ref_log_prob = nvtx.start_range(message="compute_ref_log_prob", color="red")
         data = data.to("cuda")
         assert self._is_ref
         if self._ref_is_offload_param:
@@ -457,11 +468,15 @@ class ActorRolloutRefWorker(MegatronWorker):
             offload_megatron_model_to_cpu(self.ref_module)
             log_gpu_memory_usage("After offload ref params and grad during compute_ref_log_prob", logger=logger)
         torch.cuda.empty_cache()
+        nvtx.end_range(nvtx_compute_ref_log_prob)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     @GPUMemoryLogger(role="compute_log_prob", logger=logger)
     def compute_log_prob(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_compute_log_prob = nvtx.start_range(message="compute_log_prob", color="red")
         assert self._is_actor
         if self._is_offload_param:
             load_megatron_model_to_gpu(self.actor_module, load_grad=False)
@@ -480,6 +495,8 @@ class ActorRolloutRefWorker(MegatronWorker):
             offload_megatron_model_to_cpu(self.actor_module)
             log_gpu_memory_usage("After offload actor params and grad during compute_log_prob", logger=logger)
         torch.cuda.empty_cache()
+        nvtx.end_range(nvtx_compute_log_prob)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -654,6 +671,8 @@ class CriticWorker(MegatronWorker):
 
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     def compute_values(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_compute_values = nvtx.start_range(message="compute_values", color="red")
         data = data.to("cuda")
         if self._is_offload_param:
             load_megatron_model_to_gpu(self.critic_module)
@@ -662,10 +681,14 @@ class CriticWorker(MegatronWorker):
         output = output.to("cpu")
         if self._is_offload_param:
             offload_megatron_model_to_cpu(self.critic_module)
+        nvtx.end_range(nvtx_compute_values)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     def update_critic(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_update_critic = nvtx.start_range(message="update_critic", color="red")
         data = data.to("cuda")
 
         if self._is_offload_param:
@@ -687,6 +710,8 @@ class CriticWorker(MegatronWorker):
         if self._is_offload_optimizer:
             offload_megatron_optimizer(self.critic_optimizer)
         output = output.to("cpu")
+        nvtx.end_range(nvtx_update_critic)
+        torch.cuda.profiler.stop()
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -835,7 +860,11 @@ class RewardModelWorker(MegatronWorker):
     # the input_ids, responses, attention_mask and position_ids may be different!
     @register(dispatch_mode=Dispatch.MEGATRON_COMPUTE_PROTO)
     def compute_rm_score(self, data: DataProto):
+        torch.cuda.profiler.start()
+        nvtx_compute_rm_score = nvtx.start_range(message="compute_rm_score", color="red")
         data.batch = data.batch.cuda()
         output = self.rm.compute_reward(data)
         output = output.to("cpu")
+        nvtx.end_range(nvtx_compute_rm_score)
+        torch.cuda.profiler.stop()
         return output

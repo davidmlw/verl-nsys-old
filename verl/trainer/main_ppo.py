@@ -77,6 +77,7 @@ def run_ppo(config) -> None:
     ray.get(runner.run.remote(config))
 
 
+# please make sure main_task is not scheduled on head
 @ray.remote(num_cpus=1,
     runtime_env={
         "nsight": {
@@ -86,7 +87,7 @@ def run_ppo(config) -> None:
             #"capture-range": "nvtx",
             #"capture-range-end": "stop",
             #"nvtx-capture": "main_task",
-            "kill": "none"}})  # please make sure main_task is not scheduled on head
+            "kill": "none"}})
 class TaskRunner:
     def run(self, config):
         # print initial config
@@ -250,8 +251,6 @@ def create_rl_sampler(data_config, dataset):
         sampler = SequentialSampler(data_source=dataset)
 
     return sampler
-
-    nvtx.end_range(nvtx_main_task)
 
 
 if __name__ == "__main__":
